@@ -23,12 +23,12 @@ OUT="$HOME/.hermes/registry-pins-$CHAIN.json"
 SLOT=0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
 
 snap() {
-  python3 - "$1" "$2" <<'PY'
+  python3 - "$1" "$2" "$SLOT" "$RPC" <<'PY'
 import json, subprocess, sys
-name, addr = sys.argv[1], sys.argv[2]
-slot = subprocess.run(["cast", "storage", addr, SLOT, "--rpc-url", RPC], capture_output=True, text=True).stdout.strip()
+name, addr, slot, rpc = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+slot = subprocess.run(["cast", "storage", addr, slot, "--rpc-url", rpc], capture_output=True, text=True).stdout.strip()
 impl = "0x" + slot[-40:] if slot else "?"
-code = subprocess.run(["cast", "codehash", addr, "--rpc-url", RPC], capture_output=True, text=True).stdout.strip()
+code = subprocess.run(["cast", "codehash", addr, "--rpc-url", rpc], capture_output=True, text=True).stdout.strip()
 print(json.dumps({"name": name, "proxy": addr, "implementation": impl, "codehash": code}))
 PY
 }
