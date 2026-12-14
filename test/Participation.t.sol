@@ -55,6 +55,11 @@ contract ParticipationTest is Test {
 
     // ------------------------------------------------------------- funding
 
+    function test_constructor_revertsOnZeroIdentity() public {
+        vm.expectRevert(ParticipationRegistry.ZeroAddress.selector);
+        new ParticipationRegistry(address(0), address(reputation));
+    }
+
     function test_createTask_locksFunds() public {
         uint256 taskId = _create();
         ParticipationRegistry.Task memory t = reg.getTask(taskId);

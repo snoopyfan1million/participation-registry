@@ -82,6 +82,7 @@ contract ParticipationRegistry {
     error UnknownTask(uint256 taskId);
     error WrongStatus(uint256 taskId, Status expected);
     error BadAmount();
+    error ZeroAddress();
     error BadDuration();
     error BadDeadline();
     error BadScore();
@@ -108,6 +109,7 @@ contract ParticipationRegistry {
     address public owner;
 
     constructor(address _identityRegistry, address _reputationRegistry) {
+        if (_identityRegistry == address(0)) revert ZeroAddress();
         owner = msg.sender;
         identityRegistry = _identityRegistry;
         reputationRegistry = _reputationRegistry;
