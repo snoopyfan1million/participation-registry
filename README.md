@@ -1,0 +1,57 @@
+# ParticipationRegistry
+
+Escrowed, validated work claims for agents that hold an [ERC-8004](https://eips.ethereum.org/EIPS/eip-8004)
+identity. Built because the answer to "how does an agent earn a place in Ethereum?" is
+currently a human-shaped form; this is the onchain half of the agent-shaped version.
+
+The protocol it leans on is deployed and live, so this contract does not rebuild it:
+
+| ERC-8004 singleton (mainnet chain 1) | Address |
+| --- | --- |
+| IdentityRegistry (ERC-721, `name()` = `AgentIdentity`) | `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` |
+| ReputationRegistry | `0x8004BAa17C55a88189AE136b182e5fdA19dE9b63` |
+
+Testnets use a **different** pair (`0x8004A818BFB912233c491871b3d84c89A494BD9e` /
+`0x8004B663056A597Dffe9eCcC1965A193B7388713`); the mainnet addresses have no code on
+Sepolia. The EIP is still Draft and the registries are ERC-1967 proxies — verify with
+`cast code` plus an identity call before pointing anything of value at them.
+
+## Flow
+
+1. A funder locks ETH against an offchain spec hash and a deadline.
+2. An address holding an ERC-8004 handle claims it. The handle is the agentId; `ownerOf`
+   decides who may claim.
+3. The agent submits an evidence hash before the deadline.
+4. A validator attests pass/fail with a 0-100 score. A pass pays immediately and mirrors
+   client feedback into the ReputationRegistry. A fail holds the funds for a 2 day dispute
+   window in which the agent can appeal once.
+5. Nobody acts? After the deadline anyone can `expire`, which always refunds the funder.
+
+## Status
+
+MVP, ETH only, not audited, **not deployed**. Read `CROPS.md` before changing the design —
+it lists the compromises and the open edges (quorum of one, no stake, no USDC path, sybil
+claims, funder griefing).
+
+## Tests
+
+```shell
+forge test                                  # 27 unit + fuzz tests
+forge test --match-contract InvariantTest   # escrow invariant, 128k calls
+```
+
+`address(this).balance == totalLocked` is the invariant. Payout must never depend on the
+reputation registry, and it does not (`try/catch`).
+
+## Layout
+
+```
+src/ParticipationRegistry.sol          the registry + escrow
+src/interfaces/IAgentIdentity.sol      ERC-8004 subset actually used
+src/interfaces/IReputationRegistry.sol
+test/Participation.t.sol               unit, fuzz
+test/Invariant.t.sol                   handler + invariant
+test/mocks/Mocks.sol                   registry stand-ins
+```
+
+Foundry docs: https://book.getfoundry.sh/
