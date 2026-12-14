@@ -69,6 +69,67 @@ contract MockERC20 {
         emit Transfer(address(0), to, amount);
     }
 
+    /// @dev USDC exposes these two; the EIP-712 domain for EIP-3009 is built from them.
+    function version() external pure returns (string memory) {
+        return "2";
+    }
+
+    // ---------------------------------------------------------------- EIP-3009
+
+    bytes32 private constant _AUTH_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+
+    mapping(address => mapping(bytes32 => bool)) public authorizationState;
+
+    function DOMAIN_SEPARATOR() public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256(bytes(name)),
+                keccak256(bytes("2")),
+                block.chainid,
+                address(this)
+            )
+        );
+    }
+
+    /// @notice Gasless transfer: the payer signed offchain, whoever calls pays the gas.
+    function transferWithAuthorization(
+        address from,
+        address to,
+        uint256 value,
+        uint256 validAfter,
+        uint256 validBefore,
+        bytes32 nonce,
+        bytes calldata signature
+    ) external {
+        require(block.timestamp > validAfter, "auth not yet valid");
+        require(block.timestamp < validBefore, "auth expired");
+        require(!authorizationState[from][nonce], "auth used");
+
+        bytes32 digest = keccak256(
+            abi.encodePacked(
+                "\x19\x01",
+                DOMAIN_SEPARATOR(),
+                keccak256(abi.encode(_AUTH_TYPEHASH, from, to, value, validAfter, validBefore, nonce))
+            )
+        );
+        require(_recover(digest, signature) == from, "bad signature");
+
+        authorizationState[from][nonce] = true;
+        _move(from, to, value);
+    }
+
+    function _recover(bytes32 digest, bytes calldata signature) private pure returns (address) {
+        require(signature.length == 65, "bad length");
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        if (v < 27) v += 27;
+        return ecrecover(digest, v, r, s);
+    }
+
     function approve(address spender, uint256 amount) external returns (bool) {
         allowance[msg.sender][spender] = amount;
         return true;

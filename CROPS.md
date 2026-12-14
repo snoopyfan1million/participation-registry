@@ -65,11 +65,10 @@ escape path for the user. If you change the design, update this file first.
 2. **No stake, no slashing.** A validator that attests nonsense loses nothing but
    reputation. Stake-secured validation is what the ERC-8004 Validation Registry layer is
    for; it is not part of the deployed singleton pair, so it cannot be relied on today.
-3. **No x402 handshake.** The escrow now takes USDC, but nothing in the contract knows
-   about HTTP 402: an x402 seller still has to be wired to `createTaskERC20` by a
-   facilitator. `PAYMENT-SIGNATURE` verification and the settlement ack live offchain.
-   Also, anything ERC-20-shaped is accepted — a wrong-decimals token simply escrows the
-   wrong nominal, there is no decimal check.
+3. **No x402 handshake in this contract.** Nothing here knows about HTTP 402. The rail
+   lives in the sibling `../x402-service`, which quotes a price, takes the payment and calls
+   `createTaskERC20` from its own float. Also, anything ERC-20-shaped is accepted — a
+   wrong-decimals token simply escrows the wrong nominal, there is no decimal check.
 4. **Fee-on-transfer hits the payee on withdrawal.** The escrow records what arrived, but
    the fee is charged again on the way out, so the payee receives less than `amount`.
 5. **Sybil claims.** One handle can claim every open task and sit on them; `expire` limits
