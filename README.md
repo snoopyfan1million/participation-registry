@@ -18,13 +18,15 @@ Sepolia. The EIP is still Draft and the registries are ERC-1967 proxies — veri
 
 ## Flow
 
-1. A funder locks ETH against an offchain spec hash and a deadline.
+1. A funder locks ETH against an offchain spec hash, a deadline and a validator **panel**
+   (1–7 members, majority decides; odd sizes preferred).
 2. An address holding an ERC-8004 handle claims it. The handle is the agentId; `ownerOf`
    decides who may claim.
 3. The agent submits an evidence hash before the deadline.
-4. A validator attests pass/fail with a 0-100 score. A pass pays immediately and mirrors
-   client feedback into the ReputationRegistry. A fail holds the funds for a 2 day dispute
-   window in which the agent can appeal once.
+4. Panel validators attest pass/fail with a 0-100 score. A majority pass pays immediately
+   and mirrors the *mean* passing score into the ReputationRegistry. A majority fail holds
+   the funds for a 2 day dispute window in which the agent can appeal once, which clears
+   every vote.
 5. Nobody acts? After the deadline anyone can `expire`, which always refunds the funder.
 
 ## Status
@@ -36,7 +38,7 @@ claims, funder griefing).
 ## Tests
 
 ```shell
-forge test                                  # 27 unit + fuzz tests
+forge test                                  # 39 unit + fuzz tests
 forge test --match-contract InvariantTest   # escrow invariant, 128k calls
 ```
 

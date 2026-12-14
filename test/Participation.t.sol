@@ -13,6 +13,9 @@ contract ParticipationTest is Test {
     address internal funder = address(0xF00D);
     address internal agentOwner = address(0xA9E27);
     address internal validator = address(0x7A11);
+    address internal validatorB = address(0x7B22);
+    address internal validatorC = address(0x7C33);
+    address internal validatorD = address(0x7D44);
     address internal stranger = address(0x57A);
 
     uint256 internal constant AGENT_ID = 42;
@@ -28,6 +31,9 @@ contract ParticipationTest is Test {
         reg = new ParticipationRegistry(address(identity), address(reputation));
         identity.register(AGENT_ID, agentOwner);
         reg.setValidator(validator, true);
+        reg.setValidator(validatorB, true);
+        reg.setValidator(validatorC, true);
+        reg.setValidator(validatorD, true);
 
         vm.deal(funder, 1_000 ether);
         vm.deal(agentOwner, 1 ether);
@@ -36,9 +42,26 @@ contract ParticipationTest is Test {
 
     // ------------------------------------------------------------- helpers
 
+    function _panel1() internal view returns (address[] memory p) {
+        p = new address[](1);
+        p[0] = validator;
+    }
+
+    function _panel3() internal view returns (address[] memory p) {
+        p = new address[](3);
+        p[0] = validator;
+        p[1] = validatorB;
+        p[2] = validatorC;
+    }
+
     function _create() internal returns (uint256) {
         vm.prank(funder);
-        return reg.createTask{value: AMOUNT}(keccak256("spec"), deadline);
+        return reg.createTask{value: AMOUNT}(keccak256("spec"), deadline, _panel1());
+    }
+
+    function _createWithPanel(address[] memory panel) internal returns (uint256) {
+        vm.prank(funder);
+        return reg.createTask{value: AMOUNT}(keccak256("spec"), deadline, panel);
     }
 
     function _claimed() internal returns (uint256 taskId) {
@@ -73,13 +96,13 @@ contract ParticipationTest is Test {
     function test_createTask_revertsOnZeroValue() public {
         vm.prank(funder);
         vm.expectRevert(ParticipationRegistry.BadAmount.selector);
-        reg.createTask{value: 0}(keccak256("spec"), deadline);
+        reg.createTask{value: 0}(keccak256("spec"), deadline, _panel1());
     }
 
     function test_createTask_revertsOnShortDeadline() public {
         vm.prank(funder);
         vm.expectRevert(ParticipationRegistry.BadDuration.selector);
-        reg.createTask{value: AMOUNT}(keccak256("spec"), uint64(block.timestamp + 10 minutes));
+        reg.createTask{value: AMOUNT}(keccak256("spec"), uint64(block.timestamp + 10 minutes), _panel1());
     }
 
     // ------------------------------------------------------------- claiming
@@ -323,6 +346,168 @@ contract ParticipationTest is Test {
         reg.expire(taskId);
     }
 
+    // ------------------------------------------------------------- quorum
+
+    function test_quorum_singleYesDoesNotPay() public {
+        uint256 taskId = _createWithPanel(_panel3());
+        vm.prank(agentOwner);
+        reg.claim(taskId, AGENT_ID);
+        vm.prank(agentOwner);
+        reg.submit(taskId, keccak256("evidence"));
+
+        uint256 before = agentOwner.balance;
+        vm.prank(validator);
+        reg.attest(taskId, true, 90);
+
+        assertEq(agentOwner.balance, before, "one vote of three is not a pass");
+        assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Submitted));
+        assertEq(address(reg).balance, AMOUNT);
+    }
+
+    function test_quorum_majorityPassPaysMeanScore() public {
+        uint256 taskId = _createWithPanel(_panel3());
+        vm.prank(agentOwner);
+        reg.claim(taskId, AGENT_ID);
+        vm.prank(agentOwner);
+        reg.submit(taskId, keccak256("evidence"));
+
+        vm.prank(validator);
+        reg.attest(taskId, true, 80);
+        vm.prank(validatorB);
+        reg.attest(taskId, true, 90);
+
+        assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Passed));
+        assertEq(reg.totalLocked(), 0);
+        assertEq(reputation.calls(), 1);
+        assertEq(reputation.lastValue(), 85, "mirrored score is the mean of passing votes");
+    }
+
+    function test_quorum_majorityFailHoldsFunds() public {
+        uint256 taskId = _createWithPanel(_panel3());
+        vm.prank(agentOwner);
+        reg.claim(taskId, AGENT_ID);
+        vm.prank(agentOwner);
+        reg.submit(taskId, keccak256("evidence"));
+
+        vm.prank(validator);
+        reg.attest(taskId, false, 10);
+        vm.prank(validatorB);
+        reg.attest(taskId, false, 20);
+
+        assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Failed));
+        assertEq(address(reg).balance, AMOUNT);
+        assertEq(reputation.calls(), 0);
+    }
+
+    /// @dev An even panel needs every member: 1-1 is a deadlock that the deadline resolves.
+    function test_quorum_evenPanelNeedsBoth() public {
+        address[] memory p = new address[](2);
+        p[0] = validator;
+        p[1] = validatorB;
+        uint256 taskId = _createWithPanel(p);
+
+        vm.prank(agentOwner);
+        reg.claim(taskId, AGENT_ID);
+        vm.prank(agentOwner);
+        reg.submit(taskId, keccak256("evidence"));
+
+        vm.prank(validator);
+        reg.attest(taskId, true, 70);
+        vm.prank(validatorB);
+        reg.attest(taskId, false, 20);
+        assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Submitted));
+
+        vm.warp(deadline + 1);
+        reg.expire(taskId);
+        assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Expired));
+        assertEq(reg.totalLocked(), 0);
+    }
+
+    function test_attest_revertsOutsidePanel() public {
+        uint256 taskId = _createWithPanel(_panel1()); // panel is only `validator`
+        vm.prank(agentOwner);
+        reg.claim(taskId, AGENT_ID);
+        vm.prank(agentOwner);
+        reg.submit(taskId, keccak256("evidence"));
+
+        vm.prank(validatorD); // allowed validator, not on this panel
+        vm.expectRevert(ParticipationRegistry.NotInPanel.selector);
+        reg.attest(taskId, true, 100);
+    }
+
+    function test_attest_twiceReverts() public {
+        uint256 taskId = _submitted();
+        vm.prank(validator);
+        reg.attest(taskId, false, 40);
+
+        vm.prank(validator);
+        vm.expectRevert(ParticipationRegistry.AlreadyAttested.selector);
+        reg.attest(taskId, true, 90);
+    }
+
+    function test_appeal_clearsVotes() public {
+        uint256 taskId = _createWithPanel(_panel3());
+        vm.prank(agentOwner);
+        reg.claim(taskId, AGENT_ID);
+        vm.prank(agentOwner);
+        reg.submit(taskId, keccak256("evidence"));
+
+        vm.prank(validator);
+        reg.attest(taskId, false, 20);
+        vm.prank(validatorB);
+        reg.attest(taskId, false, 20);
+
+        vm.prank(agentOwner);
+        reg.appeal(taskId);
+
+        ParticipationRegistry.Task memory t = reg.getTask(taskId);
+        assertEq(t.yes, 0);
+        assertEq(t.no, 0);
+        assertEq(t.scoreSum, 0);
+        assertFalse(reg.hasAttested(taskId, validator));
+
+        // the same validator may vote again after the appeal
+        vm.prank(validator);
+        reg.attest(taskId, true, 95);
+        assertEq(reg.getTask(taskId).yes, 1);
+    }
+
+    // ------------------------------------------------------------- panel construction
+
+    function test_createTask_rejectsEmptyPanel() public {
+        address[] memory p = new address[](0);
+        vm.prank(funder);
+        vm.expectRevert(ParticipationRegistry.EmptyPanel.selector);
+        reg.createTask{value: AMOUNT}(keccak256("spec"), deadline, p);
+    }
+
+    function test_createTask_rejectsOversizedPanel() public {
+        address[] memory p = new address[](8);
+        for (uint256 i; i < 8; ++i) {
+            p[i] = address(uint160(0x1000 + i));
+        }
+        vm.prank(funder);
+        vm.expectRevert(ParticipationRegistry.PanelTooLarge.selector);
+        reg.createTask{value: AMOUNT}(keccak256("spec"), deadline, p);
+    }
+
+    function test_createTask_rejectsDuplicateValidator() public {
+        address[] memory p = new address[](2);
+        p[0] = validator;
+        p[1] = validator;
+        vm.prank(funder);
+        vm.expectRevert(abi.encodeWithSelector(ParticipationRegistry.DuplicateValidator.selector, validator));
+        reg.createTask{value: AMOUNT}(keccak256("spec"), deadline, p);
+    }
+
+    function test_createTask_rejectsUnknownValidator() public {
+        address[] memory p = new address[](1);
+        p[0] = stranger;
+        vm.prank(funder);
+        vm.expectRevert(ParticipationRegistry.NotValidator.selector);
+        reg.createTask{value: AMOUNT}(keccak256("spec"), deadline, p);
+    }
+
     // ------------------------------------------------------------- fuzz
 
     /// @dev Whatever the amount, the payee receives exactly it and nothing stays locked.
@@ -331,7 +516,7 @@ contract ParticipationTest is Test {
         vm.deal(funder, amount);
 
         vm.prank(funder);
-        uint256 taskId = reg.createTask{value: amount}(keccak256("spec"), deadline);
+        uint256 taskId = reg.createTask{value: amount}(keccak256("spec"), deadline, _panel1());
         vm.prank(agentOwner);
         reg.claim(taskId, AGENT_ID);
         vm.prank(agentOwner);
@@ -348,7 +533,10 @@ contract ParticipationTest is Test {
 
     function testFuzz_noAttestationWithoutValidatorRole(address caller) public {
         uint256 taskId = _submitted();
-        vm.assume(caller != validator && caller != address(0));
+        vm.assume(
+            caller != validator && caller != validatorB && caller != validatorC && caller != validatorD
+                && caller != address(0)
+        );
 
         vm.prank(caller);
         vm.expectRevert(ParticipationRegistry.NotValidator.selector);

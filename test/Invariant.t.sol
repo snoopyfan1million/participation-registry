@@ -12,6 +12,8 @@ contract Handler is Test {
     uint256 internal constant AGENT_ID = 7;
     address internal agentOwner = address(0xA9E27);
     address internal validator = address(0x7A11);
+    address internal validatorB = address(0x7B22);
+    address internal validatorC = address(0x7C33);
     address internal funder = address(0xF00D);
 
     constructor(ParticipationRegistry _reg) {
@@ -20,11 +22,18 @@ contract Handler is Test {
         vm.deal(agentOwner, 1 ether);
     }
 
-    function create(uint96 rawAmount, uint32 rawDeadline) external {
+    function create(uint96 rawAmount, uint32 rawDeadline, uint8 rawPanel) external {
         uint256 amount = bound(uint256(rawAmount), 1, 10 ether);
         uint64 deadline = uint64(block.timestamp + bound(uint256(rawDeadline), 1 hours, 30 days));
+        uint8 size = uint8(bound(uint256(rawPanel), 1, 3));
+
+        address[] memory p = new address[](size);
+        p[0] = validator;
+        if (size > 1) p[1] = validatorB;
+        if (size > 2) p[2] = validatorC;
+
         vm.prank(funder);
-        reg.createTask{value: amount}(keccak256(abi.encode(amount, deadline)), deadline);
+        reg.createTask{value: amount}(keccak256(abi.encode(amount, deadline)), deadline, p);
     }
 
     function claim(uint256 rawId) external {
@@ -43,12 +52,13 @@ contract Handler is Test {
         try reg.submit(id, keccak256("evidence")) {} catch {}
     }
 
-    function attest(uint256 rawId, bool pass, uint8 score) external {
+    function attest(uint256 rawId, bool pass, uint8 score, uint8 rawWho) external {
         uint256 id = _pick(rawId);
         if (id == 0) return;
         if (reg.getTask(id).status != ParticipationRegistry.Status.Submitted) return;
-        vm.prank(validator);
-        reg.attest(id, pass, score % 101);
+        address who = _who(rawWho);
+        vm.prank(who);
+        try reg.attest(id, pass, score % 101) {} catch {}
     }
 
     function warp(uint32 secs) external {
@@ -69,6 +79,20 @@ contract Handler is Test {
         try reg.withdrawRefund(id) {} catch {}
     }
 
+    function appeal(uint256 rawId) external {
+        uint256 id = _pick(rawId);
+        if (id == 0) return;
+        vm.prank(agentOwner);
+        try reg.appeal(id) {} catch {}
+    }
+
+    function _who(uint8 rawWho) private view returns (address) {
+        uint8 i = uint8(bound(uint256(rawWho), 0, 2));
+        if (i == 0) return validator;
+        if (i == 1) return validatorB;
+        return validatorC;
+    }
+
     function _pick(uint256 rawId) private view returns (uint256) {
         if (reg.taskCount() == 0) return 0;
         return bound(rawId, 1, reg.taskCount());
@@ -86,6 +110,8 @@ contract InvariantTest is Test {
         reg = new ParticipationRegistry(address(identity), address(reputation));
         identity.register(7, address(0xA9E27));
         reg.setValidator(address(0x7A11), true);
+        reg.setValidator(address(0x7B22), true);
+        reg.setValidator(address(0x7C33), true);
 
         handler = new Handler(reg);
         targetContract(address(handler));

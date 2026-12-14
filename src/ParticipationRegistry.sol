@@ -8,9 +8,9 @@ import {IReputationRegistry} from "./interfaces/IReputationRegistry.sol";
 /// @notice Escrowed, validated work claims for agents that hold an ERC-8004 identity.
 ///
 /// An agent does not apply: it claims a funded task, submits an evidence hash and a
-/// validator attests. The validator's pass releases escrow and posts client-side
-/// feedback to the ERC-8004 ReputationRegistry. A fail holds the funds for a dispute
-/// window in which the agent can appeal once.
+/// validator panel decides. A majority pass releases escrow and posts client-side
+/// feedback to the ERC-8004 ReputationRegistry. A majority fail holds the funds for a
+/// dispute window in which the agent can appeal once.
 ///
 /// CROPS defaults (see CROPS.md — read before changing anything):
 /// - Censorship resistance: claiming is permissionless; no allowlist of agents, only
@@ -39,7 +39,10 @@ contract ParticipationRegistry {
         uint128 amount;
         uint64 deadline;
         uint64 decidedAt;
-        uint8 score;
+        uint16 scoreSum;
+        uint8 yes;
+        uint8 no;
+        uint8 quorum;
         bool appealed;
         Status status;
         bytes32 specHash;
@@ -50,25 +53,36 @@ contract ParticipationRegistry {
 
     uint64 public constant MIN_DURATION = 1 hours;
     uint64 public constant DISPUTE_WINDOW = 2 days;
+    uint8 public constant MIN_PANEL = 1;
+    uint8 public constant MAX_PANEL = 7;
 
     address public immutable identityRegistry;
     address public immutable reputationRegistry;
 
     mapping(uint256 => Task) private _tasks;
+    mapping(uint256 => address[]) private _panels;
+    mapping(uint256 => mapping(address => bool)) public hasAttested;
     mapping(address => bool) public isValidator;
     uint256 public taskCount;
     uint256 public totalLocked;
 
     uint256 private _lock;
 
+    address public owner;
+
     // ---------------------------------------------------------------- events
 
     event TaskCreated(
-        uint256 indexed taskId, address indexed funder, uint128 amount, uint64 deadline, bytes32 specHash
+        uint256 indexed taskId,
+        address indexed funder,
+        uint128 amount,
+        uint64 deadline,
+        bytes32 specHash,
+        address[] panel
     );
     event TaskClaimed(uint256 indexed taskId, uint256 indexed agentId, address indexed agentOwner);
     event EvidenceSubmitted(uint256 indexed taskId, bytes32 evidenceHash);
-    event Attested(uint256 indexed taskId, bool passed, uint8 score, address indexed validator);
+    event Attested(uint256 indexed taskId, bool pass, uint8 score, address indexed validator, uint8 yes, uint8 no);
     event FeedbackPosted(uint256 indexed taskId, uint256 indexed agentId, uint8 score);
     event AppealRaised(uint256 indexed taskId, uint256 indexed agentId);
     event Refunded(uint256 indexed taskId, address indexed funder, uint128 amount);
@@ -78,6 +92,8 @@ contract ParticipationRegistry {
 
     error NotOwner();
     error NotValidator();
+    error NotInPanel();
+    error AlreadyAttested();
     error NotAgentOwner();
     error UnknownTask(uint256 taskId);
     error WrongStatus(uint256 taskId, Status expected);
@@ -87,6 +103,9 @@ contract ParticipationRegistry {
     error BadDeadline();
     error BadScore();
     error NoEvidence();
+    error EmptyPanel();
+    error PanelTooLarge();
+    error DuplicateValidator(address validator);
     error AgentNotRegistered(uint256 agentId);
     error AlreadyClaimed(uint256 taskId);
     error AlreadyAppealed(uint256 taskId);
@@ -106,8 +125,6 @@ contract ParticipationRegistry {
         _;
     }
 
-    address public owner;
-
     constructor(address _identityRegistry, address _reputationRegistry) {
         if (_identityRegistry == address(0)) revert ZeroAddress();
         owner = msg.sender;
@@ -125,13 +142,32 @@ contract ParticipationRegistry {
     // ---------------------------------------------------------------- funding
 
     /// @param specHash hash of the offchain task spec (what counts as done).
-    function createTask(bytes32 specHash, uint64 deadline) external payable returns (uint256 taskId) {
+    /// @param panel validators allowed to decide this task. Odd sizes are preferred so a
+    ///        majority always exists; a 1-member panel is the trusted-single-reviewer case.
+    function createTask(bytes32 specHash, uint64 deadline, address[] calldata panel)
+        external
+        payable
+        returns (uint256 taskId)
+    {
         if (msg.value == 0 || msg.value > type(uint128).max) revert BadAmount();
         if (deadline < block.timestamp + MIN_DURATION) revert BadDuration();
+
+        uint256 n = panel.length;
+        if (n == 0) revert EmptyPanel();
+        if (n > MAX_PANEL) revert PanelTooLarge();
 
         unchecked {
             taskId = ++taskCount;
         }
+
+        for (uint256 i; i < n; ++i) {
+            if (!isValidator[panel[i]]) revert NotValidator();
+            for (uint256 j = i + 1; j < n; ++j) {
+                if (panel[i] == panel[j]) revert DuplicateValidator(panel[i]);
+            }
+            _panels[taskId].push(panel[i]);
+        }
+
         _tasks[taskId] = Task({
             funder: msg.sender,
             agentId: 0,
@@ -139,7 +175,10 @@ contract ParticipationRegistry {
             amount: uint128(msg.value),
             deadline: deadline,
             decidedAt: 0,
-            score: 0,
+            scoreSum: 0,
+            yes: 0,
+            no: 0,
+            quorum: uint8(n / 2 + 1),
             appealed: false,
             status: Status.Open,
             specHash: specHash,
@@ -147,7 +186,7 @@ contract ParticipationRegistry {
         });
         totalLocked += msg.value;
 
-        emit TaskCreated(taskId, msg.sender, uint128(msg.value), deadline, specHash);
+        emit TaskCreated(taskId, msg.sender, uint128(msg.value), deadline, specHash, panel);
     }
 
     // ---------------------------------------------------------------- agent side
@@ -156,8 +195,8 @@ contract ParticipationRegistry {
     function claim(uint256 taskId, uint256 agentId) external {
         Task storage t = _load(taskId, Status.Open);
         if (t.agentOwner != address(0)) revert AlreadyClaimed(taskId);
-        // Registers = mints an ERC-721; ownerOf reverts on unknown ids in some
-        // implementations, so a raw call result of zero is what we treat as unknown.
+        // ownerOf reverts on unknown ids in the canonical implementation, so a raw
+        // zero result and a revert both mean "no such agent".
         address agentOwner = _agentOwner(agentId);
         if (agentOwner == address(0)) revert AgentNotRegistered(agentId);
         if (agentOwner != msg.sender) revert NotAgentOwner();
@@ -181,14 +220,23 @@ contract ParticipationRegistry {
         emit EvidenceSubmitted(taskId, evidenceHash);
     }
 
-    /// @notice One-shot escape path for the agent when a validator fails the work.
+    /// @notice One-shot escape path for the agent after a majority fail. Clears every
+    ///         vote so the panel decides again from zero.
     function appeal(uint256 taskId) external {
         Task storage t = _load(taskId, Status.Failed);
         if (msg.sender != t.agentOwner) revert NotAgentOwner();
         if (t.appealed) revert AlreadyAppealed(taskId);
         if (block.timestamp >= t.decidedAt + DISPUTE_WINDOW) revert DisputeWindowOpen(taskId);
 
+        address[] storage panel = _panels[taskId];
+        for (uint256 i; i < panel.length; ++i) {
+            hasAttested[taskId][panel[i]] = false;
+        }
+
         t.appealed = true;
+        t.yes = 0;
+        t.no = 0;
+        t.scoreSum = 0;
         t.status = Status.Submitted;
 
         emit AppealRaised(taskId, t.agentId);
@@ -197,31 +245,43 @@ contract ParticipationRegistry {
     // ---------------------------------------------------------------- validation
 
     /// @param score 0-100, fixed point with valueDecimals 0 when mirrored to ERC-8004.
-    function attest(uint256 taskId, bool passed, uint8 score) external nonReentrant {
+    ///        The mirrored score is the mean of the passing votes.
+    function attest(uint256 taskId, bool pass, uint8 score) external nonReentrant {
         if (!isValidator[msg.sender]) revert NotValidator();
+        if (!_inPanel(taskId, msg.sender)) revert NotInPanel();
+        if (hasAttested[taskId][msg.sender]) revert AlreadyAttested();
         if (score > 100) revert BadScore();
+
         Task storage t = _load(taskId, Status.Submitted);
 
-        t.score = score;
-        t.decidedAt = uint64(block.timestamp);
-
-        if (!passed) {
-            t.status = Status.Failed;
-            emit Attested(taskId, false, score, msg.sender);
-            return;
+        hasAttested[taskId][msg.sender] = true;
+        if (pass) {
+            t.yes += 1;
+            t.scoreSum += score;
+        } else {
+            t.no += 1;
         }
 
+        emit Attested(taskId, pass, score, msg.sender, t.yes, t.no);
+
+        if (t.no >= t.quorum) {
+            t.decidedAt = uint64(block.timestamp);
+            t.status = Status.Failed;
+            return;
+        }
+        if (t.yes < t.quorum) return;
+
+        uint8 meanScore = uint8(t.scoreSum / t.yes);
         uint128 amount = t.amount;
         address payee = t.agentOwner;
+        t.decidedAt = uint64(block.timestamp);
         t.status = Status.Passed;
         totalLocked -= amount;
-
-        emit Attested(taskId, true, score, msg.sender);
 
         (bool ok,) = payee.call{value: amount}("");
         if (!ok) revert TransferFailed();
 
-        _mirrorFeedback(taskId, t.agentId, score);
+        _mirrorFeedback(taskId, t.agentId, meanScore);
     }
 
     /// @notice Anyone may expire a task past its deadline so escrow never rots.
@@ -268,6 +328,11 @@ contract ParticipationRegistry {
         return _tasks[taskId];
     }
 
+    function getPanel(uint256 taskId) external view returns (address[] memory) {
+        if (taskId == 0 || taskId > taskCount) revert UnknownTask(taskId);
+        return _panels[taskId];
+    }
+
     // ---------------------------------------------------------------- internal
 
     function _load(uint256 taskId, Status expected) private view returns (Task storage t) {
@@ -276,8 +341,14 @@ contract ParticipationRegistry {
         if (t.status != expected) revert WrongStatus(taskId, expected);
     }
 
-    /// @dev Never trust a revert from the identity registry to mean "not registered":
-    ///      unknown ids revert on the canonical implementation's ERC-721 ownerOf.
+    function _inPanel(uint256 taskId, address who) private view returns (bool) {
+        address[] storage panel = _panels[taskId];
+        for (uint256 i; i < panel.length; ++i) {
+            if (panel[i] == who) return true;
+        }
+        return false;
+    }
+
     function _agentOwner(uint256 agentId) private view returns (address agentOwner) {
         try IAgentIdentity(identityRegistry).ownerOf(agentId) returns (address o) {
             agentOwner = o;

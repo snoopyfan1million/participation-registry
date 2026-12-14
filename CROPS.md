@@ -11,12 +11,15 @@ escape path for the user. If you change the design, update this file first.
 - **No task can be stalled silently:** `expire` is callable by anyone once the deadline
   passes, on `Open`, `Claimed` and `Submitted`, and always refunds the funder. Escrow can
   never rot because both sides walked away.
-- **Accepted compromise:** the validator set is an owner-managed allowlist in the MVP. A
-  validator that refuses to sign freezes a `Submitted` task until the deadline, at which
-  point anyone can expire it and the funder is made whole. So the worst case is delay, not
-  loss, and the agent is not paid for work it did.
-- **Escape path for the agent:** one-shot `appeal` inside the dispute window, which moves
-  the task back to `Submitted` for a second attestation.
+- **Accepted compromise:** the validator *pool* is an owner-managed allowlist, and the
+  funder picks the panel for each task from it. So the funder chooses its own trust set —
+  a funder that picks colluding validators can fail honest work, and one that picks a dead
+  panel stalls the task. Both are bounded: the deadline always lets anyone expire the task
+  and make the funder whole, and the agent's work is never lost, only unpaid.
+- **Majority, not one voice:** a pass needs `quorum = n/2 + 1` of the panel, so a single
+  bought validator cannot decide by itself.
+- **Escape path for the agent:** one-shot `appeal` inside the dispute window, which clears
+  every vote and moves the task back to `Submitted` for a fresh decision.
 
 ## Open source and free
 
@@ -48,13 +51,13 @@ escape path for the user. If you change the design, update this file first.
   never block a payout.
 - Attestation covers `Submitted` only; scores are bounded to 100; an agent cannot be its
   own validator through the money path, only the funder is trusted for refunds.
-- Tested: 27 unit and fuzz tests plus a `Handler`-driven invariant
+- Tested: 39 unit and fuzz tests plus a `Handler`-driven invariant
   (`address(this).balance == totalLocked`) over 128k random calls, 0 reverts.
 
 ### Known open edges (not yet fixed, in priority order)
 
-1. **Quorum of one.** A single validator decides. Two-of-three with per-validator scores is
-   the next step, before any real money.
+1. **Panel collusion by the funder.** The funder picks the panel, so it can pick friends.
+   The median fix is a default panel per funder plus a fallback panel drawn from the pool.
 2. **No stake, no slashing.** A validator that attests nonsense loses nothing but
    reputation. Stake-secured validation is what the ERC-8004 Validation Registry layer is
    for; it is not part of the deployed singleton pair, so it cannot be relied on today.
@@ -66,3 +69,10 @@ escape path for the user. If you change the design, update this file first.
    the damage but a claim deposit would remove the incentive.
 5. **Funder griefing.** A funder cannot cancel an `Open` task before its deadline, only wait
    for `expire`. Acceptable while deadlines are short; not acceptable at 30 days.
+
+### Panel rules worth knowing
+
+- A 1-member panel is allowed and decides alone: fine for cheap tasks, weak for money.
+- An even panel needs **every** member (`n/2 + 1`). A 1-1 split of a 2-panel deadlocks until
+  the deadline refunds the funder, so prefer odd sizes.
+- The panel is capped at 7 so `appeal` can clear the vote flags in bounded gas.
