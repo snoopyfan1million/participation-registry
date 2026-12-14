@@ -3,12 +3,13 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {ParticipationRegistry} from "../src/ParticipationRegistry.sol";
-import {MockIdentity, MockReputation} from "./mocks/Mocks.sol";
+import {MockIdentity, MockReputation, MockERC20} from "./mocks/Mocks.sol";
 
 contract ParticipationTest is Test {
     ParticipationRegistry internal reg;
     MockIdentity internal identity;
     MockReputation internal reputation;
+    MockERC20 internal usdc;
 
     address internal funder = address(0xF00D);
     address internal agentOwner = address(0xA9E27);
@@ -28,6 +29,7 @@ contract ParticipationTest is Test {
 
         identity = new MockIdentity();
         reputation = new MockReputation();
+        usdc = new MockERC20();
         reg = new ParticipationRegistry(address(identity), address(reputation));
         identity.register(AGENT_ID, agentOwner);
         reg.setValidator(validator, true);
@@ -38,6 +40,15 @@ contract ParticipationTest is Test {
         vm.deal(funder, 1_000 ether);
         vm.deal(agentOwner, 1 ether);
         vm.deal(stranger, 1 ether);
+
+        usdc.mint(funder, 1_000e6);
+        vm.prank(funder);
+        usdc.approve(address(reg), type(uint256).max);
+    }
+
+    function _withdraw(address who, address token) internal {
+        vm.prank(who);
+        reg.withdraw(token);
     }
 
     // ------------------------------------------------------------- helpers
@@ -89,7 +100,7 @@ contract ParticipationTest is Test {
         assertEq(t.funder, funder);
         assertEq(t.amount, AMOUNT);
         assertEq(uint8(t.status), uint8(ParticipationRegistry.Status.Open));
-        assertEq(reg.totalLocked(), AMOUNT);
+        assertEq(reg.lockedOf(reg.ETH()), AMOUNT);
         assertEq(address(reg).balance, AMOUNT);
     }
 
@@ -175,13 +186,20 @@ contract ParticipationTest is Test {
         vm.prank(validator);
         reg.attest(taskId, true, 88);
 
-        assertEq(agentOwner.balance, before + AMOUNT);
-        assertEq(reg.totalLocked(), 0);
-        assertEq(address(reg).balance, 0);
+        // deciding credits, it does not push
+        assertEq(agentOwner.balance, before);
+        assertEq(reg.pendingOf(reg.ETH(), agentOwner), AMOUNT);
+        assertEq(reg.lockedOf(reg.ETH()), 0);
+        assertEq(reg.solvency(reg.ETH()), AMOUNT);
         assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Passed));
         assertEq(reputation.calls(), 1);
         assertEq(reputation.lastAgentId(), AGENT_ID);
         assertEq(reputation.lastValue(), 88);
+
+        _withdraw(agentOwner, reg.ETH());
+        assertEq(agentOwner.balance, before + AMOUNT);
+        assertEq(address(reg).balance, 0);
+        assertEq(reg.pendingOf(reg.ETH(), agentOwner), 0);
     }
 
     function test_attest_pass_survivesBrokenReputationRegistry() public {
@@ -192,7 +210,9 @@ contract ParticipationTest is Test {
         vm.prank(validator);
         reg.attest(taskId, true, 90);
 
-        assertEq(agentOwner.balance, before + AMOUNT, "payout must not depend on reputation");
+        assertEq(reg.pendingOf(reg.ETH(), agentOwner), AMOUNT, "payout must not depend on reputation");
+        _withdraw(agentOwner, reg.ETH());
+        assertEq(agentOwner.balance, before + AMOUNT);
         assertEq(reputation.calls(), 0);
     }
 
@@ -203,7 +223,7 @@ contract ParticipationTest is Test {
 
         assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Failed));
         assertEq(address(reg).balance, AMOUNT);
-        assertEq(reg.totalLocked(), AMOUNT);
+        assertEq(reg.lockedOf(reg.ETH()), AMOUNT);
     }
 
     function test_attest_onlyValidator() public {
@@ -262,8 +282,10 @@ contract ParticipationTest is Test {
         vm.prank(funder);
         reg.withdrawRefund(taskId);
 
+        assertEq(funder.balance, before, "credits, does not push");
+        _withdraw(funder, reg.ETH());
         assertEq(funder.balance, before + AMOUNT);
-        assertEq(reg.totalLocked(), 0);
+        assertEq(reg.lockedOf(reg.ETH()), 0);
     }
 
     function test_withdrawRefund_blockedBeforeWindow() public {
@@ -314,8 +336,10 @@ contract ParticipationTest is Test {
         vm.prank(stranger); // anyone may expire
         reg.expire(taskId);
 
+        assertEq(funder.balance, before, "credits, does not push");
+        _withdraw(funder, reg.ETH());
         assertEq(funder.balance, before + AMOUNT);
-        assertEq(reg.totalLocked(), 0);
+        assertEq(reg.lockedOf(reg.ETH()), 0);
         assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Expired));
     }
 
@@ -323,7 +347,8 @@ contract ParticipationTest is Test {
         uint256 taskId = _submitted();
         vm.warp(deadline + 1);
         reg.expire(taskId);
-        assertEq(reg.totalLocked(), 0);
+        assertEq(reg.lockedOf(reg.ETH()), 0);
+        assertEq(reg.pendingOf(reg.ETH(), funder), AMOUNT);
     }
 
     function test_expire_blockedBeforeDeadline() public {
@@ -377,7 +402,7 @@ contract ParticipationTest is Test {
         reg.attest(taskId, true, 90);
 
         assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Passed));
-        assertEq(reg.totalLocked(), 0);
+        assertEq(reg.lockedOf(reg.ETH()), 0);
         assertEq(reputation.calls(), 1);
         assertEq(reputation.lastValue(), 85, "mirrored score is the mean of passing votes");
     }
@@ -420,7 +445,7 @@ contract ParticipationTest is Test {
         vm.warp(deadline + 1);
         reg.expire(taskId);
         assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Expired));
-        assertEq(reg.totalLocked(), 0);
+        assertEq(reg.lockedOf(reg.ETH()), 0);
     }
 
     function test_attest_revertsOutsidePanel() public {
@@ -508,6 +533,136 @@ contract ParticipationTest is Test {
         reg.createTask{value: AMOUNT}(keccak256("spec"), deadline, p);
     }
 
+    // ------------------------------------------------------------- ERC-20 (USDC)
+
+    function _createERC20(uint256 amount) internal returns (uint256) {
+        vm.prank(funder);
+        return reg.createTaskERC20(keccak256("spec"), deadline, _panel1(), address(usdc), amount);
+    }
+
+    function _submittedERC20(uint256 amount) internal returns (uint256 taskId) {
+        taskId = _createERC20(amount);
+        vm.prank(agentOwner);
+        reg.claim(taskId, AGENT_ID);
+        vm.prank(agentOwner);
+        reg.submit(taskId, keccak256("evidence"));
+    }
+
+    function test_erc20_escrowsAndPaysInBaseUnits() public {
+        uint256 amount = 5e6; // 5 USDC, six decimals
+        uint256 taskId = _submittedERC20(amount);
+
+        assertEq(usdc.balanceOf(address(reg)), amount);
+        assertEq(reg.lockedOf(address(usdc)), amount);
+
+        vm.prank(validator);
+        reg.attest(taskId, true, 100);
+
+        assertEq(reg.pendingOf(address(usdc), agentOwner), amount);
+        _withdraw(agentOwner, address(usdc));
+
+        assertEq(usdc.balanceOf(agentOwner), amount);
+        assertEq(usdc.balanceOf(address(reg)), 0);
+        assertEq(reg.solvency(address(usdc)), 0);
+    }
+
+    function test_erc20_refundsOnExpire() public {
+        uint256 taskId = _createERC20(7e6);
+        uint256 before = usdc.balanceOf(funder);
+
+        vm.warp(deadline + 1);
+        reg.expire(taskId);
+        _withdraw(funder, address(usdc));
+
+        assertEq(usdc.balanceOf(funder), before + 7e6);
+        assertEq(usdc.balanceOf(address(reg)), 0);
+    }
+
+    function test_erc20_toleratesMissingReturnValue() public {
+        usdc.setNoReturn(true);
+        uint256 taskId = _submittedERC20(3e6);
+
+        vm.prank(validator);
+        reg.attest(taskId, true, 90);
+        _withdraw(agentOwner, address(usdc));
+
+        assertEq(usdc.balanceOf(agentOwner), 3e6);
+    }
+
+    function test_erc20_feeOnTransferEscrowsWhatArrived() public {
+        usdc.setFeeBps(100); // 1% burned on transfer
+        uint256 taskId = _createERC20(10e6);
+
+        assertEq(reg.getTask(taskId).amount, 9.9e6, "only what arrived is owed");
+        assertEq(reg.lockedOf(address(usdc)), 9.9e6);
+        assertEq(usdc.balanceOf(address(reg)), 9.9e6);
+    }
+
+    /// @dev USDC can blacklist an address. Deciding must still work; only the withdrawal
+    ///      of the blacklisted party is delayed.
+    function test_erc20_blacklistedPayeeDoesNotBlockDecision() public {
+        uint256 taskId = _submittedERC20(4e6);
+        usdc.setBlacklisted(agentOwner, true);
+
+        vm.prank(validator);
+        reg.attest(taskId, true, 95);
+        assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Passed));
+        assertEq(reg.pendingOf(address(usdc), agentOwner), 4e6);
+
+        vm.prank(agentOwner);
+        vm.expectRevert(ParticipationRegistry.TransferFailed.selector);
+        reg.withdraw(address(usdc));
+
+        usdc.setBlacklisted(agentOwner, false);
+        _withdraw(agentOwner, address(usdc));
+        assertEq(usdc.balanceOf(agentOwner), 4e6);
+    }
+
+    function test_erc20_andEthAccountingAreIsolated() public {
+        uint256 ethTask = _submitted();
+        uint256 usdcTask = _submittedERC20(2e6);
+
+        vm.prank(validator);
+        reg.attest(ethTask, true, 100);
+
+        assertEq(reg.lockedOf(reg.ETH()), 0);
+        assertEq(reg.lockedOf(address(usdc)), 2e6);
+        assertEq(usdc.balanceOf(address(reg)), 2e6);
+
+        vm.prank(validator);
+        reg.attest(usdcTask, true, 100);
+        assertEq(reg.solvency(address(usdc)), 2e6);
+        assertEq(reg.solvency(reg.ETH()), AMOUNT);
+    }
+
+    function test_erc20_rejectsEthSentinelAsToken() public {
+        vm.prank(funder);
+        vm.expectRevert(ParticipationRegistry.ZeroAddress.selector);
+        reg.createTaskERC20(keccak256("spec"), deadline, _panel1(), address(0), 1e6);
+    }
+
+    function test_erc20_rejectsAddressWithoutCode() public {
+        vm.prank(funder);
+        vm.expectRevert(ParticipationRegistry.NotAContract.selector);
+        reg.createTaskERC20(keccak256("spec"), deadline, _panel1(), stranger, 1e6);
+    }
+
+    function test_erc20_rejectsZeroAmount() public {
+        vm.prank(funder);
+        vm.expectRevert(ParticipationRegistry.BadAmount.selector);
+        reg.createTaskERC20(keccak256("spec"), deadline, _panel1(), address(usdc), 0);
+    }
+
+    // ------------------------------------------------------------- withdraw
+
+    function test_withdraw_revertsWhenNothingPending() public {
+        address nobody = address(0xBEEF);
+        vm.deal(nobody, 1 ether);
+        vm.expectRevert(ParticipationRegistry.NothingToWithdraw.selector);
+        vm.prank(nobody);
+        reg.withdraw(address(0));
+    }
+
     // ------------------------------------------------------------- fuzz
 
     /// @dev Whatever the amount, the payee receives exactly it and nothing stays locked.
@@ -526,9 +681,28 @@ contract ParticipationTest is Test {
         vm.prank(validator);
         reg.attest(taskId, true, 100);
 
+        assertEq(reg.pendingOf(reg.ETH(), agentOwner), amount);
+        _withdraw(agentOwner, reg.ETH());
         assertEq(agentOwner.balance - before, amount);
-        assertEq(reg.totalLocked(), 0);
+        assertEq(reg.lockedOf(reg.ETH()), 0);
         assertEq(address(reg).balance, 0);
+    }
+
+    /// @dev Same guarantee in USDC: exact base units, nothing stranded.
+    function testFuzz_erc20PaysExactAmount(uint96 rawAmount) public {
+        uint256 amount = bound(uint256(rawAmount), 1, 1_000e6);
+        usdc.mint(funder, amount);
+
+        uint256 taskId = _submittedERC20(amount);
+        vm.prank(validator);
+        reg.attest(taskId, true, 100);
+
+        assertEq(reg.pendingOf(address(usdc), agentOwner), amount);
+        _withdraw(agentOwner, address(usdc));
+
+        assertEq(usdc.balanceOf(agentOwner), amount);
+        assertEq(usdc.balanceOf(address(reg)), 0);
+        assertEq(reg.solvency(address(usdc)), 0);
     }
 
     function testFuzz_noAttestationWithoutValidatorRole(address caller) public {

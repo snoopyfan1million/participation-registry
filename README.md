@@ -18,8 +18,8 @@ Sepolia. The EIP is still Draft and the registries are ERC-1967 proxies — veri
 
 ## Flow
 
-1. A funder locks ETH against an offchain spec hash, a deadline and a validator **panel**
-   (1–7 members, majority decides; odd sizes preferred).
+1. A funder locks ETH or USDC against an offchain spec hash, a deadline and a validator
+   **panel** (1–7 members, majority decides; odd sizes preferred).
 2. An address holding an ERC-8004 handle claims it. The handle is the agentId; `ownerOf`
    decides who may claim.
 3. The agent submits an evidence hash before the deadline.
@@ -31,19 +31,25 @@ Sepolia. The EIP is still Draft and the registries are ERC-1967 proxies — veri
 
 ## Status
 
-MVP, ETH only, not audited, **not deployed**. Read `CROPS.md` before changing the design —
-it lists the compromises and the open edges (quorum of one, no stake, no USDC path, sybil
-claims, funder griefing).
+MVP, not audited, **not deployed**. ETH and USDC-denominated tasks both work (USDC Base
+mainnet `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`). Read `CROPS.md` before changing the
+design — it lists the compromises and the open edges (panel collusion, no stake, no x402
+handshake, sybil claims, funder griefing).
+
+Payouts are **credits**: a decided task credits the recipient and they call
+`withdraw(token)`. That is deliberate — USDC can blacklist an address, and a blacklisted
+payee must not be able to block a validator's decision.
 
 ## Tests
 
 ```shell
-forge test                                  # 39 unit + fuzz tests
-forge test --match-contract InvariantTest   # escrow invariant, 128k calls
+forge test                                  # 51 unit + fuzz tests
+forge test --match-contract InvariantTest   # ETH and token solvency, 128k calls
 ```
 
-`address(this).balance == totalLocked` is the invariant. Payout must never depend on the
-reputation registry, and it does not (`try/catch`).
+`address(this).balance == solvency(address(0))` and
+`usdc.balanceOf(this) == solvency(usdc)` are the invariants. Neither payout nor decision
+depends on the reputation registry, and it does not (`try/catch`).
 
 ## Layout
 

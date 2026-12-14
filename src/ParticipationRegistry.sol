@@ -18,8 +18,8 @@ import {IReputationRegistry} from "./interfaces/IReputationRegistry.sol";
 ///   anyone, so funds never rot.
 /// - Open source: MIT, no proxy, no admin upgrade path in the MVP.
 /// - Privacy: only hashes go onchain (`specHash`, `evidenceHash`); content stays offchain.
-/// - Security: native ETH escrow, checks-effects-interactions, `nonReentrant` on every
-///   value path, `address(this).balance` is the invariant for locked funds.
+/// - Security: payouts are credits the recipient withdraws, so no decision path makes an
+///   external call that can fail. `address(0)` denominates native ETH.
 contract ParticipationRegistry {
     // ---------------------------------------------------------------- types
 
@@ -36,6 +36,7 @@ contract ParticipationRegistry {
         address funder;
         uint256 agentId;
         address agentOwner;
+        address token;
         uint128 amount;
         uint64 deadline;
         uint64 decidedAt;
@@ -56,6 +57,8 @@ contract ParticipationRegistry {
     uint8 public constant MIN_PANEL = 1;
     uint8 public constant MAX_PANEL = 7;
 
+    address public constant ETH = address(0);
+
     address public immutable identityRegistry;
     address public immutable reputationRegistry;
 
@@ -63,8 +66,15 @@ contract ParticipationRegistry {
     mapping(uint256 => address[]) private _panels;
     mapping(uint256 => mapping(address => bool)) public hasAttested;
     mapping(address => bool) public isValidator;
+
+    /// @notice per-token escrow still owed to somebody by a live task
+    mapping(address => uint256) public lockedOf;
+    /// @notice per-token credit already won but not yet withdrawn
+    mapping(address => mapping(address => uint256)) public pendingOf;
+    /// @notice per-token sum of `pendingOf`, kept for the invariant
+    mapping(address => uint256) public pendingTotal;
+
     uint256 public taskCount;
-    uint256 public totalLocked;
 
     uint256 private _lock;
 
@@ -75,6 +85,7 @@ contract ParticipationRegistry {
     event TaskCreated(
         uint256 indexed taskId,
         address indexed funder,
+        address indexed token,
         uint128 amount,
         uint64 deadline,
         bytes32 specHash,
@@ -86,6 +97,8 @@ contract ParticipationRegistry {
     event FeedbackPosted(uint256 indexed taskId, uint256 indexed agentId, uint8 score);
     event AppealRaised(uint256 indexed taskId, uint256 indexed agentId);
     event Refunded(uint256 indexed taskId, address indexed funder, uint128 amount);
+    event Credited(uint256 indexed taskId, address indexed to, address indexed token, uint128 amount);
+    event Withdrawn(address indexed to, address indexed token, uint256 amount);
     event ValidatorSet(address indexed validator, bool allowed);
 
     // ---------------------------------------------------------------- errors
@@ -99,6 +112,7 @@ contract ParticipationRegistry {
     error WrongStatus(uint256 taskId, Status expected);
     error BadAmount();
     error ZeroAddress();
+    error NotAContract();
     error BadDuration();
     error BadDeadline();
     error BadScore();
@@ -110,6 +124,7 @@ contract ParticipationRegistry {
     error AlreadyClaimed(uint256 taskId);
     error AlreadyAppealed(uint256 taskId);
     error DisputeWindowOpen(uint256 taskId);
+    error NothingToWithdraw();
     error TransferFailed();
     error Reentrancy();
 
@@ -141,6 +156,7 @@ contract ParticipationRegistry {
 
     // ---------------------------------------------------------------- funding
 
+    /// @notice Fund a task paid in native ETH.
     /// @param specHash hash of the offchain task spec (what counts as done).
     /// @param panel validators allowed to decide this task. Odd sizes are preferred so a
     ///        majority always exists; a 1-member panel is the trusted-single-reviewer case.
@@ -150,6 +166,35 @@ contract ParticipationRegistry {
         returns (uint256 taskId)
     {
         if (msg.value == 0 || msg.value > type(uint128).max) revert BadAmount();
+        taskId = _create(specHash, deadline, panel, ETH, uint128(msg.value));
+        lockedOf[ETH] += msg.value;
+    }
+
+    /// @notice Fund a task paid in an ERC-20. USDC is the intended token, because x402
+    ///         settles in USDC base units.
+    /// @dev Escrows what actually arrives, so a fee-on-transfer token cannot short the
+    ///      task. `amount` is in the token's own base units: USDC has 6 decimals, so
+    ///      0.10 USDC is `100000`.
+    function createTaskERC20(bytes32 specHash, uint64 deadline, address[] calldata panel, address token, uint256 amount)
+        external
+        returns (uint256 taskId)
+    {
+        if (token == ETH) revert ZeroAddress();
+        if (token.code.length == 0) revert NotAContract();
+        if (amount == 0 || amount > type(uint128).max) revert BadAmount();
+
+        uint256 before = _balanceOf(token, address(this));
+        _safeTransferFrom(token, msg.sender, amount);
+        uint256 received = _balanceOf(token, address(this)) - before;
+
+        taskId = _create(specHash, deadline, panel, token, uint128(received));
+        lockedOf[token] += received;
+    }
+
+    function _create(bytes32 specHash, uint64 deadline, address[] calldata panel, address token, uint128 amount)
+        private
+        returns (uint256 taskId)
+    {
         if (deadline < block.timestamp + MIN_DURATION) revert BadDuration();
 
         uint256 n = panel.length;
@@ -172,7 +217,8 @@ contract ParticipationRegistry {
             funder: msg.sender,
             agentId: 0,
             agentOwner: address(0),
-            amount: uint128(msg.value),
+            token: token,
+            amount: amount,
             deadline: deadline,
             decidedAt: 0,
             scoreSum: 0,
@@ -184,9 +230,8 @@ contract ParticipationRegistry {
             specHash: specHash,
             evidenceHash: bytes32(0)
         });
-        totalLocked += msg.value;
 
-        emit TaskCreated(taskId, msg.sender, uint128(msg.value), deadline, specHash, panel);
+        emit TaskCreated(taskId, msg.sender, token, amount, deadline, specHash, panel);
     }
 
     // ---------------------------------------------------------------- agent side
@@ -246,7 +291,7 @@ contract ParticipationRegistry {
 
     /// @param score 0-100, fixed point with valueDecimals 0 when mirrored to ERC-8004.
     ///        The mirrored score is the mean of the passing votes.
-    function attest(uint256 taskId, bool pass, uint8 score) external nonReentrant {
+    function attest(uint256 taskId, bool pass, uint8 score) external {
         if (!isValidator[msg.sender]) revert NotValidator();
         if (!_inPanel(taskId, msg.sender)) revert NotInPanel();
         if (hasAttested[taskId][msg.sender]) revert AlreadyAttested();
@@ -273,19 +318,21 @@ contract ParticipationRegistry {
 
         uint8 meanScore = uint8(t.scoreSum / t.yes);
         uint128 amount = t.amount;
+        address token = t.token;
         address payee = t.agentOwner;
+
         t.decidedAt = uint64(block.timestamp);
         t.status = Status.Passed;
-        totalLocked -= amount;
+        lockedOf[token] -= amount;
+        _credit(token, payee, amount);
 
-        (bool ok,) = payee.call{value: amount}("");
-        if (!ok) revert TransferFailed();
+        emit Credited(taskId, payee, token, amount);
 
         _mirrorFeedback(taskId, t.agentId, meanScore);
     }
 
     /// @notice Anyone may expire a task past its deadline so escrow never rots.
-    function expire(uint256 taskId) external nonReentrant {
+    function expire(uint256 taskId) external {
         if (taskId == 0 || taskId > taskCount) revert UnknownTask(taskId);
         Task storage t = _tasks[taskId];
         Status s = t.status;
@@ -295,30 +342,51 @@ contract ParticipationRegistry {
         if (block.timestamp <= t.deadline) revert BadDeadline();
 
         uint128 amount = t.amount;
+        address token = t.token;
         address funder = t.funder;
-        t.status = Status.Expired;
-        totalLocked -= amount;
 
-        (bool ok,) = funder.call{value: amount}("");
-        if (!ok) revert TransferFailed();
+        t.status = Status.Expired;
+        lockedOf[token] -= amount;
+        _credit(token, funder, amount);
 
         emit Refunded(taskId, funder, amount);
     }
 
-    function withdrawRefund(uint256 taskId) external nonReentrant {
+    function withdrawRefund(uint256 taskId) external {
         Task storage t = _load(taskId, Status.Failed);
         if (msg.sender != t.funder) revert NotOwner();
         if (t.appealed) revert WrongStatus(taskId, Status.Submitted);
         if (block.timestamp < t.decidedAt + DISPUTE_WINDOW) revert DisputeWindowOpen(taskId);
 
         uint128 amount = t.amount;
-        t.status = Status.Expired;
-        totalLocked -= amount;
+        address token = t.token;
 
-        (bool ok,) = t.funder.call{value: amount}("");
-        if (!ok) revert TransferFailed();
+        t.status = Status.Expired;
+        lockedOf[token] -= amount;
+        _credit(token, t.funder, amount);
 
         emit Refunded(taskId, t.funder, amount);
+    }
+
+    // ---------------------------------------------------------------- payout
+
+    /// @notice Withdraw everything credited to you in `token`. Separate from the deciding
+    ///         transaction, so a blacklisted USDC address can never block a decision.
+    function withdraw(address token) external nonReentrant {
+        uint256 amount = pendingOf[token][msg.sender];
+        if (amount == 0) revert NothingToWithdraw();
+
+        pendingOf[token][msg.sender] = 0;
+        pendingTotal[token] -= amount;
+
+        if (token == ETH) {
+            (bool ok,) = msg.sender.call{value: amount}("");
+            if (!ok) revert TransferFailed();
+        } else {
+            _safeTransfer(token, msg.sender, amount);
+        }
+
+        emit Withdrawn(msg.sender, token, amount);
     }
 
     // ---------------------------------------------------------------- views
@@ -333,7 +401,17 @@ contract ParticipationRegistry {
         return _panels[taskId];
     }
 
+    /// @notice Everything this contract must still hold, per token.
+    function solvency(address token) public view returns (uint256) {
+        return lockedOf[token] + pendingTotal[token];
+    }
+
     // ---------------------------------------------------------------- internal
+
+    function _credit(address token, address to, uint128 amount) private {
+        pendingOf[token][to] += amount;
+        pendingTotal[token] += amount;
+    }
 
     function _load(uint256 taskId, Status expected) private view returns (Task storage t) {
         if (taskId == 0 || taskId > taskCount) revert UnknownTask(taskId);
@@ -355,6 +433,23 @@ contract ParticipationRegistry {
         } catch {
             revert AgentNotRegistered(agentId);
         }
+    }
+
+    function _balanceOf(address token, address who) private view returns (uint256) {
+        (bool ok, bytes memory ret) = token.staticcall(abi.encodeWithSelector(0x70a08231, who));
+        if (!ok || ret.length < 32) revert TransferFailed();
+        return abi.decode(ret, (uint256));
+    }
+
+    /// @dev USDT-style tokens return no boolean, so an empty return counts as success.
+    function _safeTransfer(address token, address to, uint256 amount) private {
+        (bool ok, bytes memory ret) = token.call(abi.encodeWithSelector(0xa9059cbb, to, amount));
+        if (!ok || (ret.length != 0 && !abi.decode(ret, (bool)))) revert TransferFailed();
+    }
+
+    function _safeTransferFrom(address token, address from, uint256 amount) private {
+        (bool ok, bytes memory ret) = token.call(abi.encodeWithSelector(0x23b872dd, from, address(this), amount));
+        if (!ok || (ret.length != 0 && !abi.decode(ret, (bool)))) revert TransferFailed();
     }
 
     /// @dev Reputation mirroring must never block a payout: a broken or paused

@@ -44,15 +44,19 @@ escape path for the user. If you change the design, update this file first.
 
 ## Security
 
-- Native ETH only (no ERC-20 in the MVP): no `SafeERC20` footguns and no decimal mixing.
-- Checks-effects-interactions everywhere, `nonReentrant` on every function that moves
-  value, `address(this).balance` is the invariant for `totalLocked`.
-- Reputation mirroring is wrapped in `try/catch`: a paused or broken ERC-8004 registry can
-  never block a payout.
+- Two assets only: native ETH and one ERC-20 at a time (USDC intended). Accounting is
+  per-token (`lockedOf`, `pendingOf`, `pendingTotal`), and `solvency(token)` is the
+  invariant: what the contract holds for a token equals what it owes in that token.
+- **Payouts are credits, not pushes.** Deciding a task never makes an external value call,
+  so a blacklisted USDC address (a real USDC feature) cannot block a decision — only its
+  own `withdraw`. `withdraw` is the single `nonReentrant` value path.
+- Transfers go through hand-rolled `_safeTransfer` / `_safeTransferFrom` that accept an
+  empty return (USDT style) and reject `false`. Amounts are escrowed from the *measured*
+  balance delta, so a fee-on-transfer token cannot short a task.
 - Attestation covers `Submitted` only; scores are bounded to 100; an agent cannot be its
   own validator through the money path, only the funder is trusted for refunds.
-- Tested: 39 unit and fuzz tests plus a `Handler`-driven invariant
-  (`address(this).balance == totalLocked`) over 128k random calls, 0 reverts.
+- Tested: 50 unit and fuzz tests plus two `Handler`-driven invariants (ETH and token
+  solvency) over 128k random calls, 0 reverts.
 
 ### Known open edges (not yet fixed, in priority order)
 
@@ -61,13 +65,16 @@ escape path for the user. If you change the design, update this file first.
 2. **No stake, no slashing.** A validator that attests nonsense loses nothing but
    reputation. Stake-secured validation is what the ERC-8004 Validation Registry layer is
    for; it is not part of the deployed singleton pair, so it cannot be relied on today.
-3. **No ERC-20 / x402 path.** x402 settles in USDC base units over HTTP; the escrow must
-   accept USDC (Base native `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) before the HTTP
-   rail and the escrow can share a task. Until then x402 can only be the payment *into* a
-   funder's wallet, not the escrow itself.
-4. **Sybil claims.** One handle can claim every open task and sit on them; `expire` limits
+3. **No x402 handshake.** The escrow now takes USDC, but nothing in the contract knows
+   about HTTP 402: an x402 seller still has to be wired to `createTaskERC20` by a
+   facilitator. `PAYMENT-SIGNATURE` verification and the settlement ack live offchain.
+   Also, anything ERC-20-shaped is accepted — a wrong-decimals token simply escrows the
+   wrong nominal, there is no decimal check.
+4. **Fee-on-transfer hits the payee on withdrawal.** The escrow records what arrived, but
+   the fee is charged again on the way out, so the payee receives less than `amount`.
+5. **Sybil claims.** One handle can claim every open task and sit on them; `expire` limits
    the damage but a claim deposit would remove the incentive.
-5. **Funder griefing.** A funder cannot cancel an `Open` task before its deadline, only wait
+6. **Funder griefing.** A funder cannot cancel an `Open` task before its deadline, only wait
    for `expire`. Acceptable while deadlines are short; not acceptable at 30 days.
 
 ### Panel rules worth knowing
