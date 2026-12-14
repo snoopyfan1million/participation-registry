@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export PATH="$PATH:$HOME/.foundry/bin"
-set -a; . "$HOME/.hermes/x402-basesepolia.env"; set +a
+set -a; . "$HOME/.hermes/x402-deployer.env"; set +a
 
 RPC="${BASE_SEPOLIA_RPC:?}"
 export ERC8004_IDENTITY=0x8004A818BFB912233c491871b3d84c89A494BD9e   # testnet pair, not mainnet
