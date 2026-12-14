@@ -865,3 +865,42 @@ contract ReviewGateTest is ParticipationTest {
         new ParticipationRegistry(address(identity), address(reputation), address(0), 1e6, "");
     }
 }
+
+// ---------------------------------------------------------------- feedback retry
+
+contract MirrorRetryTest is ParticipationTest {
+    function test_retry_postsAfterASwallowedFailure() public {
+        uint256 taskId = _submitted();
+        reputation.setRevert(true); // the inline mirror is swallowed
+        vm.prank(validator);
+        reg.attest(taskId, true, 90);
+        assertEq(reputation.calls(), 0, "inline mirror failed silently");
+        assertTrue(reg.getTask(taskId).mirrored == false);
+
+        reputation.setRevert(false);
+        reg.mirrorFeedback(taskId); // anyone may retry
+
+        assertEq(reputation.calls(), 1, "retry posts it");
+        assertEq(reputation.lastTag1(), "escrow-released");
+        assertTrue(reg.getTask(taskId).mirrored);
+    }
+
+    function test_retry_twiceReverts() public {
+        uint256 taskId = _submitted();
+        vm.prank(validator);
+        reg.attest(taskId, true, 90);
+
+        vm.expectRevert(abi.encodeWithSelector(ParticipationRegistry.AlreadyMirrored.selector, taskId));
+        reg.mirrorFeedback(taskId);
+    }
+
+    function test_retry_needsAPassedTask() public {
+        uint256 taskId = _claimed();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ParticipationRegistry.WrongStatus.selector, taskId, ParticipationRegistry.Status.Passed
+            )
+        );
+        reg.mirrorFeedback(taskId);
+    }
+}

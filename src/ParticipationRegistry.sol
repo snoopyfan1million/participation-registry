@@ -50,6 +50,7 @@ contract ParticipationRegistry {
         Status status;
         bytes32 specHash;
         bytes32 evidenceHash;
+        bool mirrored;
     }
 
     // ---------------------------------------------------------------- storage
@@ -58,6 +59,8 @@ contract ParticipationRegistry {
     uint64 public constant DISPUTE_WINDOW = 2 days;
     uint8 public constant MIN_PANEL = 1;
     uint8 public constant MAX_PANEL = 7;
+    /// @dev gas pinned for the reputation mirror; ~200k measured on the live registry
+    uint256 public constant MIRROR_GAS = 500_000;
 
     address public constant ETH = address(0);
 
@@ -104,6 +107,7 @@ contract ParticipationRegistry {
     event EvidenceSubmitted(uint256 indexed taskId, bytes32 evidenceHash);
     event Attested(uint256 indexed taskId, bool pass, uint8 score, address indexed validator, uint8 yes, uint8 no);
     event FeedbackPosted(uint256 indexed taskId, uint256 indexed agentId, uint8 score);
+    event MirrorRetried(uint256 indexed taskId);
     event AppealRaised(uint256 indexed taskId, uint256 indexed agentId);
     event Refunded(uint256 indexed taskId, address indexed funder, uint128 amount);
     event Credited(uint256 indexed taskId, address indexed to, address indexed token, uint128 amount);
@@ -142,6 +146,7 @@ contract ParticipationRegistry {
     error TransferFailed();
     error Reentrancy();
     error NotReviewer();
+    error AlreadyMirrored(uint256 taskId);
 
     modifier nonReentrant() {
         if (_lock == 1) revert Reentrancy();
@@ -272,7 +277,8 @@ contract ParticipationRegistry {
             appealed: false,
             status: Status.Open,
             specHash: specHash,
-            evidenceHash: bytes32(0)
+            evidenceHash: bytes32(0),
+            mirrored: false
         });
 
         emit TaskCreated(taskId, msg.sender, token, amount, deadline, specHash, panel);
@@ -397,6 +403,20 @@ contract ParticipationRegistry {
 
         emit Reviewed(taskId, false, msg.sender);
         emit Refunded(taskId, t.funder, amount);
+    }
+
+    /// @notice Repost feedback the inline attempt could not afford. The inline mirror runs in
+    ///         a try/catch, so a starved tx is silent by design; this is the visible retry.
+    ///         Anyone may call it, once, and the mirror is idempotent through `mirrored`.
+    function mirrorFeedback(uint256 taskId) external {
+        if (taskId == 0 || taskId > taskCount) revert UnknownTask(taskId);
+        Task storage t = _tasks[taskId];
+        if (t.status != Status.Passed) revert WrongStatus(taskId, Status.Passed);
+        if (t.mirrored) revert AlreadyMirrored(taskId);
+
+        t.mirrored = true;
+        _postFeedback(taskId, t.agentId, uint8(t.scoreSum / t.yes));
+        emit MirrorRetried(taskId);
     }
 
     /// @notice Anyone may expire a task past its deadline so escrow never rots.
@@ -542,9 +562,32 @@ contract ParticipationRegistry {
     ///      rotation. The URI points at the offchain JSON that carries the payment proof.
     function _mirrorFeedback(uint256 taskId, uint256 agentId, uint8 score) private {
         if (reputationRegistry == address(0)) return;
+        Task storage t0 = _tasks[taskId];
+        if (t0.mirrored) return;
+        // The mirror writes several slots (~200k measured on the live registry) and a
+        // try/catch forwards only 63/64 of the remaining gas, so it starves and reverts
+        // silently on a tight tx. Pin a stipend, and skip instead of starving.
+        if (gasleft() < MIRROR_GAS + 30_000) return;
         Task storage t = _tasks[taskId];
         bytes32 proofHash = keccak256(abi.encode(t.specHash, t.evidenceHash));
-        try IReputationRegistry(reputationRegistry)
+        try IReputationRegistry(reputationRegistry).giveFeedback{gas: MIRROR_GAS}(
+            agentId,
+            int128(uint128(score)),
+            0,
+            "escrow-released",
+            "participation",
+            feedbackBaseURI,
+            string.concat(feedbackBaseURI, "/tasks/", _u(taskId)),
+            proofHash
+        ) {
+            _tasks[taskId].mirrored = true;
+            emit FeedbackPosted(taskId, agentId, score);
+        } catch {}
+    }
+
+    function _postFeedback(uint256 taskId, uint256 agentId, uint8 score) private {
+        Task storage t = _tasks[taskId];
+        IReputationRegistry(reputationRegistry)
             .giveFeedback(
                 agentId,
                 int128(uint128(score)),
@@ -553,10 +596,9 @@ contract ParticipationRegistry {
                 "participation",
                 feedbackBaseURI,
                 string.concat(feedbackBaseURI, "/tasks/", _u(taskId)),
-                proofHash
-            ) {
-            emit FeedbackPosted(taskId, agentId, score);
-        } catch {}
+                keccak256(abi.encode(t.specHash, t.evidenceHash))
+            );
+        emit FeedbackPosted(taskId, agentId, score);
     }
 
     function _agentWallet(uint256 agentId) private view returns (address wallet) {

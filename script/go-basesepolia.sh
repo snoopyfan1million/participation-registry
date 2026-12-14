@@ -41,6 +41,9 @@ RPC_URL=$RPC
 CHAIN_ID=84532
 USDC=$USDC
 FACILITATOR_URL=https://x402.org/facilitator
+IDENTITY=$ERC8004_IDENTITY
+TOKEN_NAME=USDC
+TOKEN_VERSION=2
 ENV
 echo "wrote $SVC"
 echo "next: cd x402-service && npm start   (needs test USDC on $X402_DEPLOYER_ADDR)"

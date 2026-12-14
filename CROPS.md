@@ -106,6 +106,10 @@ escape path for the user. If you change the design, update this file first.
 8. **The review gate is only as good as `reviewAbove`.** Set it to 0 and every task pays on
    quorum alone; set it too low and the reviewer becomes the bottleneck. There is no
    per-funder threshold.
+9. **A starved mirror is silent by design.** The inline feedback call costs ~240k gas on the
+   live registry; `eth_estimateGas` cannot see it when the call reverts, so a payout sent on
+   a tight limit pays and skips the feedback. `mirrorFeedback(taskId)` is the retry, and
+   funders of relays must send `release` with ≥500k gas. Automating that retry is open.
 
 ### Panel rules worth knowing
 
