@@ -29,13 +29,15 @@ contract ParticipationRegistry {
         Submitted,
         Passed,
         Failed,
-        Expired
+        Expired,
+        AwaitingReview
     }
 
     struct Task {
         address funder;
         uint256 agentId;
         address agentOwner;
+        address payee;
         address token;
         uint128 amount;
         uint64 deadline;
@@ -61,6 +63,13 @@ contract ParticipationRegistry {
 
     address public immutable identityRegistry;
     address public immutable reputationRegistry;
+    /// @notice Base URI for the offchain feedback JSON that grounds each payout.
+    string public feedbackBaseURI;
+    /// @notice Above this amount (token base units) a quorum pass waits for a human.
+    ///         Zero disables the gate.
+    uint128 public reviewAbove;
+    /// @notice The human that releases or rejects a large task.
+    address public reviewer;
 
     mapping(uint256 => Task) private _tasks;
     mapping(uint256 => address[]) private _panels;
@@ -100,6 +109,11 @@ contract ParticipationRegistry {
     event Credited(uint256 indexed taskId, address indexed to, address indexed token, uint128 amount);
     event Withdrawn(address indexed to, address indexed token, uint256 amount);
     event ValidatorSet(address indexed validator, bool allowed);
+    event ReviewQueued(uint256 indexed taskId, uint128 amount);
+    event Reviewed(uint256 indexed taskId, bool released, address indexed reviewer);
+    event ReviewerSet(address indexed reviewer);
+    event ReviewAboveSet(uint128 amount);
+    event FeedbackBaseURISet(string uri);
 
     // ---------------------------------------------------------------- errors
 
@@ -127,6 +141,7 @@ contract ParticipationRegistry {
     error NothingToWithdraw();
     error TransferFailed();
     error Reentrancy();
+    error NotReviewer();
 
     modifier nonReentrant() {
         if (_lock == 1) revert Reentrancy();
@@ -140,11 +155,21 @@ contract ParticipationRegistry {
         _;
     }
 
-    constructor(address _identityRegistry, address _reputationRegistry) {
+    constructor(
+        address _identityRegistry,
+        address _reputationRegistry,
+        address _reviewer,
+        uint128 _reviewAbove,
+        string memory _feedbackBaseURI
+    ) {
         if (_identityRegistry == address(0)) revert ZeroAddress();
+        if (_reviewAbove != 0 && _reviewer == address(0)) revert ZeroAddress();
         owner = msg.sender;
         identityRegistry = _identityRegistry;
         reputationRegistry = _reputationRegistry;
+        reviewer = _reviewer;
+        reviewAbove = _reviewAbove;
+        feedbackBaseURI = _feedbackBaseURI;
     }
 
     // ---------------------------------------------------------------- admin
@@ -152,6 +177,24 @@ contract ParticipationRegistry {
     function setValidator(address validator, bool allowed) external onlyOwner {
         isValidator[validator] = allowed;
         emit ValidatorSet(validator, allowed);
+    }
+
+    /// @notice Who may release or reject a task held by the value gate.
+    function setReviewer(address who) external onlyOwner {
+        if (who == address(0)) revert ZeroAddress();
+        reviewer = who;
+        emit ReviewerSet(who);
+    }
+
+    /// @notice Value above which a quorum pass only queues the task. 0 disables the gate.
+    function setReviewAbove(uint128 amount) external onlyOwner {
+        reviewAbove = amount;
+        emit ReviewAboveSet(amount);
+    }
+
+    function setFeedbackBaseURI(string calldata uri) external onlyOwner {
+        feedbackBaseURI = uri;
+        emit FeedbackBaseURISet(uri);
     }
 
     // ---------------------------------------------------------------- funding
@@ -217,6 +260,7 @@ contract ParticipationRegistry {
             funder: msg.sender,
             agentId: 0,
             agentOwner: address(0),
+            payee: address(0),
             token: token,
             amount: amount,
             deadline: deadline,
@@ -316,19 +360,43 @@ contract ParticipationRegistry {
         }
         if (t.yes < t.quorum) return;
 
-        uint8 meanScore = uint8(t.scoreSum / t.yes);
-        uint128 amount = t.amount;
-        address token = t.token;
-        address payee = t.agentOwner;
-
+        // Pay the agent's declared, EIP-1271-verified wallet when it has one: it survives
+        // key rotation and NFT transfers, and it is the funder's expected `payTo`. Fall
+        // back to the NFT owner only when the agent never declared one.
+        address payee = _agentWallet(t.agentId);
+        if (payee == address(0)) payee = t.agentOwner;
+        t.payee = payee;
         t.decidedAt = uint64(block.timestamp);
-        t.status = Status.Passed;
-        lockedOf[token] -= amount;
-        _credit(token, payee, amount);
 
-        emit Credited(taskId, payee, token, amount);
+        if (reviewAbove != 0 && t.amount >= reviewAbove) {
+            t.status = Status.AwaitingReview;
+            emit ReviewQueued(taskId, t.amount);
+            return;
+        }
 
-        _mirrorFeedback(taskId, t.agentId, meanScore);
+        _payout(taskId, t, payee);
+    }
+
+    /// @notice Release a task the value gate parked. Reviewer only.
+    function release(uint256 taskId) external {
+        if (msg.sender != reviewer) revert NotReviewer();
+        Task storage t = _load(taskId, Status.AwaitingReview);
+        _payout(taskId, t, t.payee);
+        emit Reviewed(taskId, true, msg.sender);
+    }
+
+    /// @notice Reject a parked task: the funder gets the escrow back. Reviewer only.
+    function rejectReview(uint256 taskId) external {
+        if (msg.sender != reviewer) revert NotReviewer();
+        Task storage t = _load(taskId, Status.AwaitingReview);
+
+        uint128 amount = t.amount;
+        t.status = Status.Expired;
+        lockedOf[t.token] -= amount;
+        _credit(t.token, t.funder, amount);
+
+        emit Reviewed(taskId, false, msg.sender);
+        emit Refunded(taskId, t.funder, amount);
     }
 
     /// @notice Anyone may expire a task past its deadline so escrow never rots.
@@ -408,6 +476,21 @@ contract ParticipationRegistry {
 
     // ---------------------------------------------------------------- internal
 
+    /// @dev Single payout path, shared by the quorum pass and the human release.
+    function _payout(uint256 taskId, Task storage t, address payee) private {
+        uint128 amount = t.amount;
+        address token = t.token;
+        uint8 yes = t.yes;
+
+        t.status = Status.Passed;
+        lockedOf[token] -= amount;
+        _credit(token, payee, amount);
+
+        emit Credited(taskId, payee, token, amount);
+
+        _mirrorFeedback(taskId, t.agentId, uint8(t.scoreSum / yes));
+    }
+
     function _credit(address token, address to, uint128 amount) private {
         pendingOf[token][to] += amount;
         pendingTotal[token] += amount;
@@ -454,11 +537,47 @@ contract ParticipationRegistry {
 
     /// @dev Reputation mirroring must never block a payout: a broken or paused
     ///      registry cannot be allowed to freeze escrow.
+    ///      The tag says HOW it was verified (`escrow-released`), not how much it is worth:
+    ///      the weight is the consumer's policy. `ratee` is the agentId, so it survives key
+    ///      rotation. The URI points at the offchain JSON that carries the payment proof.
     function _mirrorFeedback(uint256 taskId, uint256 agentId, uint8 score) private {
         if (reputationRegistry == address(0)) return;
+        Task storage t = _tasks[taskId];
+        bytes32 proofHash = keccak256(abi.encode(t.specHash, t.evidenceHash));
         try IReputationRegistry(reputationRegistry)
-            .giveFeedback(agentId, int128(uint128(score)), 0, "participation", "validated", "", "", bytes32(0)) {
+            .giveFeedback(
+                agentId,
+                int128(uint128(score)),
+                0,
+                "escrow-released",
+                "participation",
+                feedbackBaseURI,
+                string.concat(feedbackBaseURI, "/tasks/", _u(taskId)),
+                proofHash
+            ) {
             emit FeedbackPosted(taskId, agentId, score);
         } catch {}
+    }
+
+    function _agentWallet(uint256 agentId) private view returns (address wallet) {
+        try IAgentIdentity(identityRegistry).getAgentWallet(agentId) returns (address w) {
+            wallet = w;
+        } catch {}
+    }
+
+    function _u(uint256 v) private pure returns (string memory) {
+        if (v == 0) return "0";
+        uint256 n;
+        uint256 x = v;
+        while (x != 0) {
+            n++;
+            x /= 10;
+        }
+        bytes memory b = new bytes(n);
+        while (v != 0) {
+            b[--n] = bytes1(uint8(48 + (v % 10)));
+            v /= 10;
+        }
+        return string(b);
     }
 }

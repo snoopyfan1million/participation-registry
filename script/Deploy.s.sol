@@ -14,9 +14,13 @@ contract Deploy is Script {
     function run() external returns (ParticipationRegistry registry) {
         address identity = vm.envAddress("ERC8004_IDENTITY");
         address reputation = vm.envAddress("ERC8004_REPUTATION");
+        address reviewer = vm.envOr("REVIEWER", msg.sender);
+        // 100 USDC (6 decimals) by default; 0 disables the human gate
+        uint128 reviewAbove = uint128(vm.envOr("REVIEW_ABOVE", uint256(100e6)));
+        string memory feedbackBaseURI = vm.envOr("FEEDBACK_BASE_URI", string(""));
 
         vm.startBroadcast();
-        registry = new ParticipationRegistry(identity, reputation);
+        registry = new ParticipationRegistry(identity, reputation, reviewer, reviewAbove, feedbackBaseURI);
         vm.stopBroadcast();
     }
 }

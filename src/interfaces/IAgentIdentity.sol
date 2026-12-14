@@ -11,4 +11,9 @@ pragma solidity 0.8.28;
 interface IAgentIdentity {
     /// @notice ERC-721 owner of the agent handle. The agentId is the tokenId.
     function ownerOf(uint256 agentId) external view returns (address);
+
+    /// @notice Wallet the agent declared for payments, EIP-712/ERC-1271 verified and
+    ///         cleared automatically on transfer. Zero (or a revert) when unset.
+    ///         This is the best `payTo` available: prefer it over `ownerOf`.
+    function getAgentWallet(uint256 agentId) external view returns (address);
 }

@@ -131,7 +131,7 @@ contract InvariantTest is Test {
         MockIdentity identity = new MockIdentity();
         MockReputation reputation = new MockReputation();
         usdc = new MockERC20();
-        reg = new ParticipationRegistry(address(identity), address(reputation));
+        reg = new ParticipationRegistry(address(identity), address(reputation), address(0), 0, "");
         identity.register(7, address(0xA9E27));
         reg.setValidator(address(0x7A11), true);
         reg.setValidator(address(0x7B22), true);

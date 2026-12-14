@@ -20,6 +20,21 @@ escape path for the user. If you change the design, update this file first.
   bought validator cannot decide by itself.
 - **Escape path for the agent:** one-shot `appeal` inside the dispute window, which clears
   every vote and moves the task back to `Submitted` for a fresh decision.
+- **Payee is the agent's own:** when the handle declares an `agentWallet`, the credit goes
+  there instead of to the NFT owner, and the payee is snapshotted at decision time. A
+  transfer of the handle therefore cannot steal a payout already won, and key rotation does
+  not strand it. Address resolution stays permissionless: we never read an offchain file to
+  decide who gets paid.
+- **Accepted compromise:** an offchain registration file is *not* checked onchain, so an
+  agent can claim with a dead or orphan file. The verdict comes from `GET /agents/:id/preflight`
+  in the service, which is a report, not a gate. A gate would need an oracle or a validator
+  mandate.
+- **Value gate:** above `reviewAbove` a quorum pass only *queues* the task
+  (`AwaitingReview`); the reviewer must release or reject it. This reintroduces one human
+  voice, deliberately, and only above a threshold the deployer sets.
+- **Accepted compromise:** the reviewer can sit on a queued task forever — `expire` does not
+  touch `AwaitingReview`, and `rejectReview` is the only way out besides a release. The
+  reviewer is also a single address, mutable by the owner.
 
 ## Open source and free
 
@@ -55,8 +70,17 @@ escape path for the user. If you change the design, update this file first.
   balance delta, so a fee-on-transfer token cannot short a task.
 - Attestation covers `Submitted` only; scores are bounded to 100; an agent cannot be its
   own validator through the money path, only the funder is trusted for refunds.
-- Tested: 50 unit and fuzz tests plus two `Handler`-driven invariants (ETH and token
-  solvency) over 128k random calls, 0 reverts.
+- Tested: 162 unit, fuzz and invariant tests: solvency invariants over 128k random calls,
+  payout-target resolution, the review gate and the feedback grounding.
+- **Reputation mirroring must never block money** (`try/catch`), and it is grounded: tag1
+  says *how* the fact was verified (`escrow-released`), the `feedbackURI` points at a JSON
+  that carries `proofOfPayment {txHash, chainId}`, and `feedbackHash` is
+  `keccak256(specHash, evidenceHash)`. The ratee is the `agentId`, so it survives key
+  rotation. Weights stay out of the chain: they are the consumer's policy.
+- **Dependencies are watched.** `script/watch-registries.sh pin|check` pins the ERC-1967
+  implementation slot and codehash of both registries and fails on change. The proxies have
+  a single EOA owner and no timelock, so an `Upgraded` event on a registry we depend on is
+  an operational incident, not a curiosity.
 
 ### Known open edges (not yet fixed, in priority order)
 
@@ -75,6 +99,13 @@ escape path for the user. If you change the design, update this file first.
    the damage but a claim deposit would remove the incentive.
 6. **Funder griefing.** A funder cannot cancel an `Open` task before its deadline, only wait
    for `expire`. Acceptable while deadlines are short; not acceptable at 30 days.
+7. **`getAgentWallet` is trusted blindly.** A malicious handle can point its `payee` at a
+   contract that rejects transfers; the credit model absorbs it (the funds are not lost, the
+   payee simply cannot withdraw them) but nobody detects it. The preflight reports the
+   mismatch with the NFT owner; nothing stops it.
+8. **The review gate is only as good as `reviewAbove`.** Set it to 0 and every task pays on
+   quorum alone; set it too low and the reviewer becomes the bottleneck. There is no
+   per-funder threshold.
 
 ### Panel rules worth knowing
 

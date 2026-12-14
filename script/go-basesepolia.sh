@@ -11,7 +11,11 @@ RPC="${BASE_SEPOLIA_RPC:?}"
 export ERC8004_IDENTITY=0x8004A818BFB912233c491871b3d84c89A494BD9e   # testnet pair, not mainnet
 export ERC8004_REPUTATION=0x8004B663056A597Dffe9eCcC1965A193B7388713
 USDC=0x036CbD53842c5426634e7929541eC2318f3dCF7e                      # Base Sepolia USDC, 6 decimals
+SERVICE_URL="${SERVICE_URL:-http://127.0.0.1:8402}"
 VALIDATOR="${VALIDATOR:-$X402_DEPLOYER_ADDR}"
+export REVIEWER="${REVIEWER:-$X402_DEPLOYER_ADDR}"
+export REVIEW_ABOVE="${REVIEW_ABOVE:-100000000}" # 100 USDC; 0 desactiva la porta humana
+export FEEDBACK_BASE_URI="${FEEDBACK_BASE_URI:-$SERVICE_URL}"
 
 echo "deployer $X402_DEPLOYER_ADDR  balance $(cast balance "$X402_DEPLOYER_ADDR" --rpc-url "$RPC")"
 echo "usdc     $(cast call "$USDC" 'balanceOf(address)(uint256)' "$X402_DEPLOYER_ADDR" --rpc-url "$RPC")"

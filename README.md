@@ -23,11 +23,17 @@ Sepolia. The EIP is still Draft and the registries are ERC-1967 proxies — veri
 2. An address holding an ERC-8004 handle claims it. The handle is the agentId; `ownerOf`
    decides who may claim.
 3. The agent submits an evidence hash before the deadline.
-4. Panel validators attest pass/fail with a 0-100 score. A majority pass pays immediately
-   and mirrors the *mean* passing score into the ReputationRegistry. A majority fail holds
-   the funds for a 2 day dispute window in which the agent can appeal once, which clears
-   every vote.
+4. Panel validators attest pass/fail with a 0-100 score. A majority pass pays the agent's
+   **declared `agentWallet`** (falling back to `ownerOf`) and mirrors the *mean* passing
+   score into the ReputationRegistry, tagged `escrow-released` and grounded with a
+   `feedbackURI` + proof hash. A majority fail holds the funds for a 2 day dispute window in
+   which the agent can appeal once, which clears every vote.
+   Above `reviewAbove` the pass does not pay: the task parks in `AwaitingReview` until the
+   reviewer calls `release` or `rejectReview`.
 5. Nobody acts? After the deadline anyone can `expire`, which always refunds the funder.
+6. Deploy with `ERC8004_IDENTITY`, `ERC8004_REPUTATION`, optional `REVIEWER` (defaults to
+   the deployer), `REVIEW_ABOVE` (default 100e6, 0 disables the gate) and `FEEDBACK_BASE_URI`;
+   `script/go-basesepolia.sh` does it end to end on testnet.
 
 ## Status
 

@@ -18,19 +18,23 @@ contract ParticipationTest is Test {
     address internal validatorC = address(0x7C33);
     address internal validatorD = address(0x7D44);
     address internal stranger = address(0x57A);
+    address internal reviewer = address(0x9E47);
+    address internal agentWallet = address(0x77A11);
 
     uint256 internal constant AGENT_ID = 42;
     uint256 internal constant AMOUNT = 1 ether;
     uint64 internal deadline;
 
-    function setUp() public {
+    function setUp() public virtual {
         vm.warp(1_700_000_000);
         deadline = uint64(block.timestamp + 7 days);
 
         identity = new MockIdentity();
         reputation = new MockReputation();
         usdc = new MockERC20();
-        reg = new ParticipationRegistry(address(identity), address(reputation));
+        reg = new ParticipationRegistry(
+            address(identity), address(reputation), reviewer, 0, "https://example.test/feedback"
+        );
         identity.register(AGENT_ID, agentOwner);
         reg.setValidator(validator, true);
         reg.setValidator(validatorB, true);
@@ -91,7 +95,7 @@ contract ParticipationTest is Test {
 
     function test_constructor_revertsOnZeroIdentity() public {
         vm.expectRevert(ParticipationRegistry.ZeroAddress.selector);
-        new ParticipationRegistry(address(0), address(reputation));
+        new ParticipationRegistry(address(0), address(reputation), reviewer, 0, "");
     }
 
     function test_createTask_locksFunds() public {
@@ -715,5 +719,149 @@ contract ParticipationTest is Test {
         vm.prank(caller);
         vm.expectRevert(ParticipationRegistry.NotValidator.selector);
         reg.attest(taskId, true, 50);
+    }
+}
+
+// ---------------------------------------------------------------- payee resolution
+
+contract PayeeTest is ParticipationTest {
+    function test_payee_prefersAgentWalletOverOwner() public {
+        identity.setAgentWallet(AGENT_ID, agentWallet);
+        uint256 taskId = _submitted();
+
+        vm.prank(validator);
+        reg.attest(taskId, true, 90);
+
+        assertEq(reg.getTask(taskId).payee, agentWallet, "declared wallet wins");
+        assertEq(reg.pendingOf(address(0), agentWallet), AMOUNT, "credit goes to the wallet");
+        assertEq(reg.pendingOf(address(0), agentOwner), 0, "owner gets nothing extra");
+    }
+
+    function test_payee_fallsBackToOwnerWhenUnset() public {
+        uint256 taskId = _submitted();
+
+        vm.prank(validator);
+        reg.attest(taskId, true, 90);
+
+        assertEq(reg.getTask(taskId).payee, agentOwner, "no wallet declared, owner is the payee");
+        assertEq(reg.pendingOf(address(0), agentOwner), AMOUNT);
+    }
+
+    function test_payee_survivesTransferAfterDecision() public {
+        identity.setAgentWallet(AGENT_ID, agentWallet);
+        uint256 taskId = _submitted();
+
+        vm.prank(validator);
+        reg.attest(taskId, true, 100);
+
+        // the NFT moves and the new owner would be a different address
+        identity.register(AGENT_ID + 1, stranger);
+        assertEq(reg.getTask(taskId).payee, agentWallet, "payee is snapshotted");
+    }
+}
+
+// ---------------------------------------------------------------- value gate
+
+contract ReviewGateTest is ParticipationTest {
+    /// @dev The gate is switched on per test so the inherited cases still pay directly.
+    function _gate() internal {
+        reg.setReviewAbove(uint128(AMOUNT));
+    }
+
+    function test_gate_queuesInsteadOfPaying() public {
+        _gate();
+        uint256 taskId = _submitted();
+        vm.prank(validator);
+        reg.attest(taskId, true, 95);
+
+        assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.AwaitingReview));
+        assertEq(reg.pendingOf(address(0), agentOwner), 0, "nothing credited yet");
+        // neither paid nor failed, so the funder cannot pull the escrow back yet
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ParticipationRegistry.WrongStatus.selector, taskId, ParticipationRegistry.Status.Failed
+            )
+        );
+        vm.prank(funder);
+        reg.withdrawRefund(taskId);
+    }
+
+    function test_gate_releasePaysAndMirrorsFeedback() public {
+        _gate();
+        uint256 taskId = _submitted();
+        vm.prank(validator);
+        reg.attest(taskId, true, 80);
+
+        vm.prank(reviewer);
+        reg.release(taskId);
+
+        assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Passed));
+        assertEq(reg.pendingOf(address(0), agentOwner), AMOUNT);
+        assertEq(reputation.calls(), 1, "feedback posted on release");
+        assertEq(reputation.lastTag1(), "escrow-released");
+        assertEq(reputation.lastEndpoint(), "https://example.test/feedback");
+        assertEq(reputation.lastURI(), "https://example.test/feedback/tasks/1");
+        assertEq(reputation.lastHash(), keccak256(abi.encode(keccak256("spec"), keccak256("evidence"))));
+    }
+
+    function test_gate_rejectRefundsFunder() public {
+        _gate();
+        uint256 taskId = _submitted();
+        vm.prank(validator);
+        reg.attest(taskId, true, 70);
+
+        vm.prank(reviewer);
+        reg.rejectReview(taskId);
+
+        assertEq(reg.pendingOf(address(0), funder), AMOUNT, "funder made whole");
+        assertEq(reg.pendingOf(address(0), agentOwner), 0);
+        _withdraw(funder, address(0));
+    }
+
+    function test_gate_onlyReviewer() public {
+        _gate();
+        uint256 taskId = _submitted();
+        vm.prank(validator);
+        reg.attest(taskId, true, 70);
+
+        vm.prank(stranger);
+        vm.expectRevert(ParticipationRegistry.NotReviewer.selector);
+        reg.release(taskId);
+    }
+
+    function test_gate_belowThresholdPaysImmediately() public {
+        reg.setReviewAbove(uint128(AMOUNT * 2));
+        uint256 taskId = _submitted();
+        vm.prank(validator);
+        reg.attest(taskId, true, 70);
+
+        assertEq(reg.pendingOf(address(0), agentOwner), AMOUNT, "under the gate it pays directly");
+    }
+
+    function test_gate_failStillHolds() public {
+        _gate();
+        uint256 taskId = _submitted();
+        vm.prank(validator);
+        reg.attest(taskId, false, 10);
+        assertEq(uint8(reg.getTask(taskId).status), uint8(ParticipationRegistry.Status.Failed));
+    }
+
+    function test_gate_cannotExpireAQueuedTask() public {
+        _gate();
+        uint256 taskId = _submitted();
+        vm.prank(validator);
+        reg.attest(taskId, true, 70);
+        vm.warp(block.timestamp + 30 days);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ParticipationRegistry.WrongStatus.selector, taskId, ParticipationRegistry.Status.Claimed
+            )
+        );
+        reg.expire(taskId);
+    }
+
+    function test_constructor_requiresReviewerWhenGated() public {
+        vm.expectRevert(ParticipationRegistry.ZeroAddress.selector);
+        new ParticipationRegistry(address(identity), address(reputation), address(0), 1e6, "");
     }
 }

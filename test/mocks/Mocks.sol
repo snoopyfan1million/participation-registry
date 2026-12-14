@@ -8,7 +8,17 @@ import {IReputationRegistry} from "../../src/interfaces/IReputationRegistry.sol"
 ///      tokenId is the agentId. Unknown ids revert, as the real one does.
 contract MockIdentity {
     mapping(uint256 => address) public ownerOf;
+    mapping(uint256 => address) internal _wallet;
     mapping(uint256 => bool) private _minted;
+
+    /// @dev ERC-8004 lets the owner declare a payment wallet; it wins over ownerOf.
+    function setAgentWallet(uint256 agentId, address wallet) external {
+        _wallet[agentId] = wallet;
+    }
+
+    function getAgentWallet(uint256 agentId) external view returns (address) {
+        return _wallet[agentId];
+    }
 
     function register(uint256 agentId, address to) external {
         require(!_minted[agentId], "minted");
@@ -27,6 +37,10 @@ contract MockReputation {
     uint256 public calls;
     uint256 public lastAgentId;
     int128 public lastValue;
+    string public lastTag1;
+    string public lastEndpoint;
+    string public lastURI;
+    bytes32 public lastHash;
 
     function setRevert(bool v) external {
         toggleRevert = v;
@@ -36,15 +50,19 @@ contract MockReputation {
         uint256 agentId,
         int128 value,
         uint8,
+        string calldata tag1,
         string calldata,
-        string calldata,
-        string calldata,
-        string calldata,
-        bytes32
+        string calldata endpoint,
+        string calldata uri,
+        bytes32 proofHash
     ) external {
         require(!toggleRevert, "paused");
         calls++;
         lastAgentId = agentId;
+        lastTag1 = tag1;
+        lastEndpoint = endpoint;
+        lastURI = uri;
+        lastHash = proofHash;
         lastValue = value;
     }
 }
